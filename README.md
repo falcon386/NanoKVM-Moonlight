@@ -35,7 +35,35 @@ It replaces the stock Go `NanoKVM-Server` and browser WebRTC stream with a small
 | `47999` | UDP | ENet control and HID input (AES-128-GCM) |
 | `48000` | UDP | Audio RTP listener (reserved for optional USB audio) |
 
-## Install
+## Flash MicroSD Card
+
+Use a prebuilt microSD image to flash a fresh card for a Sipeed NanoKVM (SG2002). The image is based on Sipeed's official `2.5.4` SD card image with `nanokvm-moonlight` preinstalled and the stock `NanoKVM-Server` disabled.
+
+### Option 1: Flash the Image
+
+1. Write `dist/nanokvm-moonlight-sg2002-sd.img.xz` to a microSD card (minimum 4 GB) with **balenaEtcher**, **Raspberry Pi Imager** (select **Use custom**), or `dd`:
+
+```bash
+xz -dc dist/nanokvm-moonlight-sg2002-sd.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+2. Replace `/dev/sdX` with your microSD card device.
+3. Insert the card into the NanoKVM and connect Ethernet and power.
+4. On first boot, the root filesystem expands automatically to use the card space (up to 8 GB).
+5. Find the device IP on your router DHCP table and open `http://<nanokvm-ip>/`.
+6. Default SSH access remains enabled (`root` / `root`) so you can inspect logs or change settings.
+
+### Option 2: Build the MicroSD Image Yourself
+
+Run the build script on a Linux host with `sudo`, `curl`, `xz`, `e2fsprogs`, and `tar`:
+
+```bash
+./scripts/build-sd-image.sh
+```
+
+The script downloads Sipeed's `2.5.4` base image, installs `dist/nanokvm-moonlight-riscv64.tar.gz`, verifies the ext4 filesystem, and writes `dist/nanokvm-moonlight-sg2002-sd.img.xz` with a `.sha256` file.
+
+## Install Over Existing Stock OS
 
 1. Clone this repository.
 2. Run the deploy script from the `deploy` directory:

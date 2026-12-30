@@ -1,5 +1,8 @@
 /target/
 /dist/stage/
+/dist/*.img
+/dist/*.img.xz
+/dist/*.sha256
 *.log
 .DS_Store
 Cargo.lock
