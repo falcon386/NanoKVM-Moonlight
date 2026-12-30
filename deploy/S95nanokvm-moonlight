@@ -1,0 +1,82 @@
+#!/bin/sh
+# SysV init script for NanoKVM Moonlight (lightweight replacement for NanoKVM-Server)
+
+APP_DIR=/kvmapp/moonlight
+BIN="$APP_DIR/nanokvm-moonlight"
+CFG_DIR=/etc/nanokvm-moonlight
+PIDFILE=/run/nanokvm-moonlight.pid
+LOGFILE=/var/log/nanokvm-moonlight.log
+
+export LD_LIBRARY_PATH="$APP_DIR/dl_lib:/kvmapp/server/dl_lib"
+
+start_svc() {
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+        echo "nanokvm-moonlight already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+
+    # Stop stock Go server / kvm_system so we own VI/VPSS/VENC exclusively
+    killall -INT NanoKVM-Server 2>/dev/null || true
+    killall -INT kvm_system 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        pidof NanoKVM-Server >/dev/null 2>&1 || break
+        sleep 1
+    done
+    killall -KILL NanoKVM-Server 2>/dev/null || true
+
+    # Ensure HDMI receiver kernel module is loaded
+    if [ -x /etc/init.d/S16lontium ] && [ ! -r /proc/lontium/status ]; then
+        /etc/init.d/S16lontium start || true
+    fi
+
+    # Lower Sophgo kernel log verbosity
+    if [ -w /sys/module/soph_base/parameters/base_log_lv ]; then
+        echo 0 > /sys/module/soph_base/parameters/base_log_lv
+    fi
+
+    # Open Moonlight + Web UI ports if iptables rules exist
+    for spec in "tcp:80" "tcp:47984" "tcp:47989" "tcp:48010" "udp:47998" "udp:47999" "udp:48000"; do
+        proto="${spec%%:*}"
+        port="${spec##*:}"
+        iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || \
+            iptables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+    done
+
+    mkdir -p "$CFG_DIR"
+    "$BIN" --config-dir "$CFG_DIR" >"$LOGFILE" 2>&1 &
+    echo $! > "$PIDFILE"
+    echo "nanokvm-moonlight started (pid $!)"
+}
+
+stop_svc() {
+    if [ -f "$PIDFILE" ]; then
+        PID="$(cat "$PIDFILE")"
+        if kill -0 "$PID" 2>/dev/null; then
+            kill -TERM "$PID" 2>/dev/null || true
+            for i in 1 2 3 4 5; do
+                kill -0 "$PID" 2>/dev/null || break
+                sleep 1
+            done
+            kill -KILL "$PID" 2>/dev/null || true
+        fi
+        rm -f "$PIDFILE"
+    else
+        killall -TERM nanokvm-moonlight 2>/dev/null || true
+    fi
+    echo "nanokvm-moonlight stopped"
+}
+
+case "$1" in
+    start)   start_svc ;;
+    stop)    stop_svc ;;
+    restart) stop_svc; sleep 1; start_svc ;;
+    status)
+        if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+            echo "running (pid $(cat "$PIDFILE"))"
+        else
+            echo "stopped"
+            exit 1
+        fi
+        ;;
+    *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

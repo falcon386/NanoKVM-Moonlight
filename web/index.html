@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NanoKVM Moonlight</title>
+<style>
+  :root {
+    --bg: #0f1115; --card: #171a21; --border: #262b36;
+    --fg: #e6e9ef; --muted: #8b93a7; --accent: #4c8dff;
+    --ok: #2ecc71; --warn: #f1c40f; --err: #e74c3c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+         background: var(--bg); color: var(--fg); line-height: 1.45; }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--border);
+           display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  header h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: .2px; }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px;
+          border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: rgba(46,204,113,.35); }
+  .pill.warn { color: var(--warn); border-color: rgba(241,196,15,.35); }
+  .pill.err { color: var(--err); border-color: rgba(231,76,60,.35); }
+  main { max-width: 960px; margin: 18px auto; padding: 0 16px 40px;
+         display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .card.full { grid-column: 1 / -1; }
+  .card h2 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase;
+             letter-spacing: .06em; color: var(--muted); }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; font-size: 13px; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-variant-numeric: tabular-nums; font-weight: 500; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input, select { width: 100%; background: #0f1115; color: var(--fg);
+                  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 14px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+           padding: 8px 14px; font-size: 13px; font-weight: 500; cursor: pointer; }
+  button.sec { background: #232834; color: var(--fg); border: 1px solid var(--border); }
+  button.danger { background: rgba(231,76,60,.16); color: #ff7b6b; border: 1px solid rgba(231,76,60,.35); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .item { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 10px; background: #0f1115; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; }
+  .item .meta { font-size: 12px; color: var(--muted); word-break: break-all; }
+  .pin-input { width: 96px; text-align: center; letter-spacing: 4px; font-size: 16px; font-weight: 600; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  #toast { position: fixed; bottom: 16px; right: 16px; background: #1e2430; color: var(--fg);
+           border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; font-size: 13px;
+           display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>NanoKVM Moonlight</h1>
+  <div class="row">
+    <span id="badge-hdmi" class="pill">HDMI …</span>
+    <span id="badge-hevc" class="pill">Codec …</span>
+    <span id="badge-stream" class="pill">Idle</span>
+  </div>
+</header>
+
+<main>
+  <section class="card full">
+    <h2>Moonlight Pairing</h2>
+    <p style="font-size:13px;color:var(--muted);margin:0 0 10px">
+      Add this device's IP in <b>Moonlight</b>, click the host, and enter the 4-digit PIN shown on your PC below.
+      No Tailscale is bundled — connect over your LAN or existing WireGuard / Tailscale subnet.
+    </p>
+    <div id="pending-list"></div>
+    <h2 style="margin-top:14px">Paired Clients</h2>
+    <div id="clients-list"></div>
+  </section>
+
+  <section class="card">
+    <h2>Live Status</h2>
+    <div class="kv">
+      <span class="k">Hardware</span><span class="v" id="st-hw">—</span>
+      <span class="k">HDMI Signal</span><span class="v" id="st-hdmi">—</span>
+      <span class="k">Encoder</span><span class="v" id="st-codec">—</span>
+      <span class="k">Active Stream</span><span class="v" id="st-stream">—</span>
+      <span class="k">Frames / FEC</span><span class="v" id="st-frames">—</span>
+      <span class="k">Memory</span><span class="v" id="st-mem">—</span>
+      <span class="k">Load Avg</span><span class="v" id="st-load">—</span>
+      <span class="k">Power / HDD LED</span><span class="v" id="st-leds">—</span>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button class="sec" onclick="doAction('force_idr')">Force Keyframe</button>
+      <button class="sec" onclick="doAction('reset_hdmi')">Reset HDMI</button>
+      <button class="sec" onclick="doAction('release_hid')">Release Keys</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>ATX Power Controls</h2>
+    <p style="font-size:13px;color:var(--muted);margin:0 0 12px">
+      Controls motherboard front-panel pins via Sipeed ATX-B board (auto-detected from <code>/etc/kvm/hw</code>).
+    </p>
+    <div class="row">
+      <button onclick="doPower('power_short')">Power (500 ms)</button>
+      <button class="danger" onclick="if(confirm('Hold power button for 5 seconds (force off)?')) doPower('power_long')">Force Off (5 s)</button>
+      <button class="sec" onclick="if(confirm('Pulse reset button?')) doPower('reset')">Reset</button>
+    </div>
+  </section>
+
+  <section class="card full">
+    <h2>Stream &amp; Network Settings</h2>
+    <form onsubmit="saveConfig(event)">
+      <div class="grid2">
+        <div>
+          <label>Moonlight Hostname</label>
+          <input id="cfg-hostname" required>
+        </div>
+        <div>
+          <label>Preferred Codec</label>
+          <select id="cfg-codec">
+            <option value="auto">Auto (prefer H.265 if supported)</option>
+            <option value="hevc">H.265 / HEVC</option>
+            <option value="h264">H.264</option>
+          </select>
+        </div>
+        <div>
+          <label>Max FPS</label>
+          <select id="cfg-fps">
+            <option value="60">60 FPS</option>
+            <option value="30">30 FPS</option>
+          </select>
+        </div>
+        <div>
+          <label>Bitrate Cap (Kbps, 500–10000)</label>
+          <input id="cfg-bitrate" type="number" min="500" max="10000" step="100">
+        </div>
+        <div>
+          <label>FEC Percentage (0–20%, lower = less CPU)</label>
+          <input id="cfg-fec" type="number" min="0" max="20">
+        </div>
+        <div>
+          <label>Mouse Mode</label>
+          <select id="cfg-mouse">
+            <option value="auto">Auto (Moonlight decides)</option>
+            <option value="absolute">Absolute</option>
+            <option value="relative">Relative</option>
+          </select>
+        </div>
+        <div>
+          <label>Web UI Password (optional, blank = no auth)</label>
+          <input id="cfg-pass" type="password" placeholder="Leave blank for open LAN access">
+        </div>
+        <div>
+          <label>Moonlight Ports (HTTP / HTTPS / RTSP)</label>
+          <input id="cfg-ports" disabled value="47989 / 47984 / 48010">
+        </div>
+      </div>
+      <div class="row" style="margin-top:14px">
+        <button type="submit">Save Settings</button>
+      </div>
+    </form>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+const toast = (m) => {
+  const el = document.getElementById('toast');
+  el.textContent = m; el.style.display = 'block';
+  clearTimeout(window._tt); window._tt = setTimeout(() => el.style.display = 'none', 2600);
+};
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  if (res.status === 401) { toast('Unauthorized (check browser auth prompt)'); throw new Error('401'); }
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function refresh() {
+  try {
+    const [st, pend, clients] = await Promise.all([
+      api('/api/status'),
+      api('/api/pairing/pending'),
+      api('/api/clients')
+    ]);
+    const bh = document.getElementById('badge-hdmi');
+    bh.textContent = st.hdmi.active ? `HDMI ${st.hdmi.width}x${st.hdmi.height}@${st.hdmi.fps}` : `HDMI ${st.hdmi.signal}`;
+    bh.className = 'pill ' + (st.hdmi.active ? 'ok' : 'warn');
+
+    const bc = document.getElementById('badge-hevc');
+    bc.textContent = st.supports_h265 ? 'H.265 + H.264' : 'H.264 only';
+    bc.className = 'pill ' + (st.supports_h265 ? 'ok' : 'warn');
+
+    const bs = document.getElementById('badge-stream');
+    bs.textContent = st.stream.active ? `Streaming (${st.stream.codec.toUpperCase()})` : 'Idle';
+    bs.className = 'pill ' + (st.stream.active ? 'ok' : '');
+
+    document.getElementById('st-hw').textContent = st.power.hw_version;
+    document.getElementById('st-hdmi').textContent = st.hdmi.active ? `${st.hdmi.width}x${st.hdmi.height} @ ${st.hdmi.fps} Hz (${st.hdmi.chip})` : st.hdmi.signal;
+    document.getElementById('st-codec').textContent = st.supports_h265 ? 'SG2002 VPU (H.265/H.264)' : 'SG2002 VPU (H.264)';
+    document.getElementById('st-stream').textContent = st.stream.active
+      ? `${st.stream.client_name} · ${st.stream.width}x${st.stream.height}@${st.stream.fps} ${st.stream.codec}` : 'None';
+    document.getElementById('st-frames').textContent = `${st.stream.frames_sent} / ${st.stream.fec_packets_sent} parity`;
+    document.getElementById('st-mem').textContent = `${st.mem_used_mb} / ${st.mem_total_mb} MB`;
+    document.getElementById('st-load').textContent = st.load_avg;
+    document.getElementById('st-leds').textContent = `PWR: ${st.power.pwr_led ? 'ON' : 'OFF'} · HDD: ${st.power.hdd_led ? 'ON' : 'OFF'}`;
+
+    const pl = document.getElementById('pending-list');
+    pl.innerHTML = pend.length === 0
+      ? '<div class="item"><span class="meta">No pending pairing requests.</span></div>'
+      : pend.map(p => `
+        <div class="item">
+          <div>
+            <b>${esc(p.client_name)}</b> <span class="meta">${esc(p.client_ip)}</span>
+            <div class="meta">FP: ${esc(p.fingerprint.slice(0, 16))}… · waiting ${p.age_secs}s</div>
+          </div>
+          <div class="row">
+            <input class="pin-input" id="pin-${esc(p.id)}" maxlength="4" placeholder="PIN" inputmode="numeric">
+            <button onclick="sendPin('${esc(p.id)}')">Pair</button>
+            <button class="sec" onclick="cancelPin('${esc(p.id)}')">Cancel</button>
+          </div>
+        </div>`).join('');
+
+    const cl = document.getElementById('clients-list');
+    cl.innerHTML = clients.length === 0
+      ? '<div class="item"><span class="meta">No paired clients yet.</span></div>'
+      : clients.map(c => `
+        <div class="item">
+          <div>
+            <b>${esc(c.name)}</b>
+            <div class="meta">FP: ${esc(c.fingerprint.slice(0, 24))}…</div>
+          </div>
+          <button class="danger" onclick="unpair('${esc(c.id)}')">Unpair</button>
+        </div>`).join('');
+  } catch {}
+}
+async function loadConfig() {
+  const c = await api('/api/config');
+  document.getElementById('cfg-hostname').value = c.hostname;
+  document.getElementById('cfg-codec').value = c.codec;
+  document.getElementById('cfg-fps').value = String(c.max_fps);
+  document.getElementById('cfg-bitrate').value = c.max_bitrate_kbps;
+  document.getElementById('cfg-fec').value = c.fec_percentage;
+  document.getElementById('cfg-mouse').value = c.mouse_mode;
+  document.getElementById('cfg-pass').value = c.web_password || '';
+  document.getElementById('cfg-ports').value = `${c.http_port} / ${c.https_port} / ${c.rtsp_port}`;
+}
+async function saveConfig(e) {
+  e.preventDefault();
+  const c = await api('/api/config');
+  c.hostname = document.getElementById('cfg-hostname').value.trim();
+  c.codec = document.getElementById('cfg-codec').value;
+  c.max_fps = Number(document.getElementById('cfg-fps').value);
+  c.max_bitrate_kbps = Number(document.getElementById('cfg-bitrate').value);
+  c.fec_percentage = Number(document.getElementById('cfg-fec').value);
+  c.mouse_mode = document.getElementById('cfg-mouse').value;
+  c.web_password = document.getElementById('cfg-pass').value;
+  await api('/api/config', { method: 'POST', body: JSON.stringify(c) });
+  toast('Settings saved'); refresh();
+}
+async function sendPin(id) {
+  const pin = document.getElementById('pin-' + id).value.trim();
+  if (!/^\d{4}$/.test(pin)) { toast('Enter a 4-digit PIN'); return; }
+  await api('/api/pairing/pin', { method: 'POST', body: JSON.stringify({ id, pin }) });
+  toast('PIN sent to Moonlight'); refresh();
+}
+async function cancelPin(id) {
+  await api('/api/pairing/cancel', { method: 'POST', body: JSON.stringify({ id }) });
+  toast('Pairing cancelled'); refresh();
+}
+async function unpair(id) {
+  await api('/api/clients/' + encodeURIComponent(id), { method: 'DELETE' });
+  toast('Client unpaired'); refresh();
+}
+async function doPower(action) {
+  await api('/api/power', { method: 'POST', body: JSON.stringify({ action }) });
+  toast('Power command sent');
+}
+async function doAction(action) {
+  await api('/api/actions', { method: 'POST', body: JSON.stringify({ action }) });
+  toast('Action triggered: ' + action);
+}
+loadConfig().catch(() => {});
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

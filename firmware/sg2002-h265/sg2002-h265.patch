@@ -1,0 +1,336 @@
+diff --git a/support/sg2002/additional/kvm/include/kvm_vision.h b/support/sg2002/additional/kvm/include/kvm_vision.h
+index 4b34e0a..da48cd9 100644
+--- a/support/sg2002/additional/kvm/include/kvm_vision.h
++++ b/support/sg2002/additional/kvm/include/kvm_vision.h
+@@ -13,6 +13,8 @@ extern "C" {
+ #define IMG_MJPEG_TYPE   0
+ #define IMG_H264_TYPE_IF 3
+ #define IMG_H264_TYPE_PF 4
++#define IMG_H265_TYPE_IF 6
++#define IMG_H265_TYPE_PF 7
+ 
+ typedef struct {
+     uint8_t *data;
+@@ -41,6 +43,9 @@ int kvmv_hdmi_control(uint8_t enable);
+ uint8_t kvmv_hdmi_signal_active(void);
+ int kvmv_capture_state(uint64_t *receiver_sequence);
+ 
++int kvmv_supports_h265(void);
++int kvmv_request_idr(uint8_t type);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/support/sg2002/additional/kvm/src/kvm_vision.cpp b/support/sg2002/additional/kvm/src/kvm_vision.cpp
+index f921286..6856c15 100644
+--- a/support/sg2002/additional/kvm/src/kvm_vision.cpp
++++ b/support/sg2002/additional/kvm/src/kvm_vision.cpp
+@@ -17,6 +17,7 @@
+ 
+ #define VENC_MJPEG 0
+ #define VENC_H264 1
++#define VENC_H265 2
+ #define default_h264_gop 30
+ #define hdmi_signal_file_path "/kvmapp/kvm/state"
+ #define watchdog_mode_path "/etc/kvm/watchdog"
+@@ -294,15 +295,15 @@ int kvmv_read_img(uint16_t width, uint16_t height, uint8_t type,
+ {
+     if (!out) return IMG_VENC_ERROR;
+     *out = {};
+-    if (type > VENC_H264) return IMG_VENC_ERROR;
+-    std::lock_guard<std::mutex> lock(capture_mutex[type]);
++    if (type > VENC_H265) return IMG_VENC_ERROR;
++    std::lock_guard<std::mutex> lock(capture_mutex[type == VENC_MJPEG ? 0 : 1]);
+     if (try_exit_thread) return IMG_NOT_EXIST;
+     if (input_result != 0) return input_result;
+     if (width == 0 || height == 0) {
+         width = capture_input.width;
+         height = capture_input.height;
+     }
+-    quality = type == VENC_H264 ? maxmin_data(10000, 500, quality) : maxmin_data(100, 50, quality);
++    quality = (type == VENC_H264 || type == VENC_H265) ? maxmin_data(10000, 500, quality) : maxmin_data(100, 50, quality);
+     fps = maxmin_data(60, 1, fps);
+     auto codec = static_cast<kvm_mmf::Codec>(type);
+     kvm_mmf::Frame frame;
+@@ -327,7 +328,8 @@ int kvmv_read_img(uint16_t width, uint16_t height, uint8_t type,
+     }
+     *out = {frame.data, frame.size, frame.timestamp, frame.token, type};
+     return codec == kvm_mmf::MJPEG ? IMG_MJPEG_TYPE :
+-           (frame.keyframe ? IMG_H264_TYPE_IF : IMG_H264_TYPE_PF);
++           (codec == kvm_mmf::H265 ? (frame.keyframe ? IMG_H265_TYPE_IF : IMG_H265_TYPE_PF) :
++            (frame.keyframe ? IMG_H264_TYPE_IF : IMG_H264_TYPE_PF));
+ }
+ 
+ void kvmv_release_frame(kvmv_frame_t *frame)
+@@ -340,8 +342,8 @@ void kvmv_release_frame(kvmv_frame_t *frame)
+ 
+ void kvmv_stop_stream(uint8_t type)
+ {
+-    if (type > VENC_H264) return;
+-    std::lock_guard<std::mutex> lock(capture_mutex[type]);
++    if (type > VENC_H265) return;
++    std::lock_guard<std::mutex> lock(capture_mutex[type == VENC_MJPEG ? 0 : 1]);
+     kvm_mmf::stop(static_cast<kvm_mmf::Codec>(type));
+     if (type == VENC_MJPEG) jpeg_detection = {};
+ }
+@@ -406,3 +408,14 @@ int kvmv_capture_state(uint64_t *receiver_sequence)
+     if (receiver_sequence) *receiver_sequence = input_sequence;
+     return input_result;
+ }
++
++int kvmv_supports_h265()
++{
++    return kvm_mmf::supports_h265() ? 1 : 0;
++}
++
++int kvmv_request_idr(uint8_t type)
++{
++    if (type != VENC_H264 && type != VENC_H265) return -1;
++    return kvm_mmf::request_idr(static_cast<kvm_mmf::Codec>(type));
++}
+diff --git a/support/sg2002/additional/kvm_mmf/include/kvm_mmf.hpp b/support/sg2002/additional/kvm_mmf/include/kvm_mmf.hpp
+index a4580bc..9ae21b6 100644
+--- a/support/sg2002/additional/kvm_mmf/include/kvm_mmf.hpp
++++ b/support/sg2002/additional/kvm_mmf/include/kvm_mmf.hpp
+@@ -5,7 +5,7 @@
+ // VI -> VPSS -> VENC, with no application queue of encoded frames.
+ namespace kvm_mmf __attribute__((visibility("default"))) {
+ 
+-enum Codec { MJPEG = 0, H264 = 1 };
++enum Codec { MJPEG = 0, H264 = 1, H265 = 2 };
+ 
+ struct InputTiming {
+     uint32_t width = 0, height = 0;
+@@ -39,12 +39,14 @@ struct Frame {
+ 
+ // Configure only confirmed CSI input; identical timing keeps the pipeline.
+ // Failure leaves acquisition disabled. No implicit initialization in acquire.
+-bool configure(const InputTiming &input);
+-bool deinitialize();
+-void stop(Codec codec);
++__attribute__((visibility("default"))) bool configure(const InputTiming &input);
++__attribute__((visibility("default"))) bool deinitialize();
++__attribute__((visibility("default"))) void stop(Codec codec);
+ 
+-int acquire(Codec codec, uint16_t width, uint16_t height, uint16_t quality,
++__attribute__((visibility("default"))) int acquire(Codec codec, uint16_t width, uint16_t height, uint16_t quality,
+             uint16_t fps, uint8_t gop, Frame *frame);
+-void release(Codec codec, uint64_t token);
++__attribute__((visibility("default"))) void release(Codec codec, uint64_t token);
++__attribute__((visibility("default"))) int request_idr(Codec codec);
++__attribute__((visibility("default"))) bool supports_h265();
+ 
+ } // namespace kvm_mmf
+diff --git a/support/sg2002/additional/kvm_mmf/src/kvm_mmf.cpp b/support/sg2002/additional/kvm_mmf/src/kvm_mmf.cpp
+index 67e2cf9..507364d 100644
+--- a/support/sg2002/additional/kvm_mmf/src/kvm_mmf.cpp
++++ b/support/sg2002/additional/kvm_mmf/src/kvm_mmf.cpp
+@@ -35,6 +35,7 @@ struct Channel {
+     bool bound = false, receiving = false, acquired = false, failed = false;
+     uint16_t width = 0, height = 0, quality = 0, fps = 0;
+     uint8_t gop = 0;
++    Codec active_codec = MJPEG;
+     uint64_t token = 0, pts_offset = 0;
+     bool first_pts = true;
+     VENC_STREAM_S stream = {};
+@@ -52,8 +53,10 @@ bool stale_resources_cleared = false;
+ InputTiming source;
+ bool source_ready = false;
+ 
+-int channel_id(Codec codec) { return codec == H264 ? 0 : 1; }
+-bool valid_codec(Codec codec) { return codec == H264 || codec == MJPEG; }
++int slot_id(Codec codec) { return codec == MJPEG ? 0 : 1; }
++int channel_id(Codec codec) { return codec == MJPEG ? 1 : 0; }
++bool valid_codec(Codec codec) { return codec == H264 || codec == H265 || codec == MJPEG; }
++bool is_video(Codec codec) { return codec == H264 || codec == H265; }
+ 
+ bool check(int result, const char *operation)
+ {
+@@ -122,7 +125,7 @@ bool clear_stale_resources()
+ 
+ bool release_locked(Codec codec)
+ {
+-    Channel &ch = channels[codec];
++    Channel &ch = channels[slot_id(codec)];
+     if (!ch.acquired) return true;
+     if (!check(CVI_VENC_ReleaseStream(channel_id(codec), &ch.stream), "ReleaseStream")) {
+         ch.failed = true;
+@@ -135,7 +138,7 @@ bool release_locked(Codec codec)
+ 
+ bool stop_locked(Codec codec)
+ {
+-    Channel &ch = channels[codec];
++    Channel &ch = channels[slot_id(codec)];
+     const int id = channel_id(codec);
+     ch.failed = true;
+     if (ch.bound && check(SAMPLE_COMM_VPSS_UnBind_VENC(group, id, id), "UnBind_VENC")) ch.bound = false;
+@@ -162,7 +165,7 @@ bool stop_locked(Codec codec)
+ 
+ bool configure_output(Codec codec, uint16_t width, uint16_t height, uint16_t fps)
+ {
+-    Channel &ch = channels[codec];
++    Channel &ch = channels[slot_id(codec)];
+     const int id = channel_id(codec);
+     VPSS_CHN_ATTR_S attr = {};
+     attr.u32Width = width;
+@@ -184,7 +187,7 @@ bool configure_output(Codec codec, uint16_t width, uint16_t height, uint16_t fps
+                                             DATA_BITWIDTH_8, COMPRESS_MODE_NONE, DEFAULT_ALIGN);
+     pool.u32BlkCnt = 2; // SDK working buffers, as in demo_main_stream.c.
+     pool.enRemapMode = VB_REMAP_MODE_CACHED;
+-    snprintf(pool.acName, sizeof(pool.acName), "kvm_%s", codec == H264 ? "h264" : "mjpeg");
++    snprintf(pool.acName, sizeof(pool.acName), "kvm_%s", codec == H265 ? "h265" : (codec == H264 ? "h264" : "mjpeg"));
+     ch.pool = CVI_VB_CreatePool(&pool);
+     if (ch.pool == VB_INVALID_POOLID) return check(CVI_FAILURE, "CreatePool");
+     if (!check(CVI_VPSS_AttachVbPool(group, id, ch.pool), "AttachVbPool")) return false;
+@@ -316,27 +319,37 @@ bool start_locked(Codec codec, uint16_t width, uint16_t height,
+                   uint16_t quality, uint16_t fps, uint8_t gop)
+ {
+     if (!stop_locked(codec)) return false;
+-    Channel &ch = channels[codec];
++    Channel &ch = channels[slot_id(codec)];
+     const int id = channel_id(codec);
+     ch.width = width;
+     ch.height = height;
+     ch.quality = quality;
+     ch.fps = fps;
+     ch.gop = gop;
++    ch.active_codec = codec;
+     if (!configure_output(codec, width, height, fps)) return false;
+ 
+     VENC_CHN_ATTR_S attr = {};
+-    attr.stVencAttr.enType = codec == H264 ? PT_H264 : PT_MJPEG;
++    attr.stVencAttr.enType = codec == H265 ? PT_H265 : (codec == H264 ? PT_H264 : PT_MJPEG);
+     attr.stVencAttr.u32MaxPicWidth = attr.stVencAttr.u32PicWidth = width;
+     attr.stVencAttr.u32MaxPicHeight = attr.stVencAttr.u32PicHeight = height;
+     // High-quality MJPEG can exceed half the uncompressed pixel count.
+     // The JPEG engine requires a 1024-byte aligned bitstream buffer size.
+-    const uint32_t buffer_size = uint32_t(width) * height * (codec == H264 ? 1 : 3) / 2;
++    const uint32_t buffer_size = uint32_t(width) * height * (is_video(codec) ? 1 : 3) / 2;
+     attr.stVencAttr.u32BufSize = (buffer_size + 1023) & ~1023U;
+     attr.stVencAttr.u32Profile = 0;
+     attr.stVencAttr.bByFrame = CVI_TRUE;
+     // bEsBufQueueEn and bIsoSendFrmEn remain disabled, as in the demo.
+-    if (codec == H264) {
++    if (codec == H265) {
++        attr.stRcAttr.enRcMode = VENC_RC_MODE_H265CBR;
++        auto &cbr = attr.stRcAttr.stH265Cbr;
++        cbr.u32Gop = gop;
++        cbr.u32StatTime = 2;
++        cbr.u32SrcFrameRate = cbr.fr32DstFrameRate = fps;
++        cbr.u32BitRate = quality;
++        attr.stGopAttr.enGopMode = VENC_GOPMODE_NORMALP;
++        attr.stGopAttr.stNormalP.s32IPQpDelta = 2;
++    } else if (codec == H264) {
+         attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
+         auto &cbr = attr.stRcAttr.stH264Cbr;
+         cbr.u32Gop = gop;
+@@ -361,6 +374,14 @@ bool start_locked(Codec codec, uint16_t width, uint16_t height,
+         vui.stVuiTimeInfo.num_units_in_tick = 1000;
+         vui.stVuiTimeInfo.time_scale = 2000 * fps;
+         if (!check(CVI_VENC_SetH264Vui(id, &vui), "SetH264Vui")) return false;
++    } else if (codec == H265) {
++        VENC_H265_VUI_S vui = {};
++        if (!check(CVI_VENC_GetH265Vui(id, &vui), "GetH265Vui")) return false;
++        vui.stVuiTimeInfo.timing_info_present_flag = 1;
++        vui.stVuiTimeInfo.num_units_in_tick = 1000;
++        vui.stVuiTimeInfo.time_scale = 1000 * fps;
++        vui.stVuiTimeInfo.num_ticks_poc_diff_one_minus1 = 0;
++        if (!check(CVI_VENC_SetH265Vui(id, &vui), "SetH265Vui")) return false;
+     }
+     if (!check(SAMPLE_COMM_VPSS_Bind_VENC(group, id, id), "Bind_VENC")) return false;
+     ch.bound = true;
+@@ -373,7 +394,7 @@ bool start_locked(Codec codec, uint16_t width, uint16_t height,
+ 
+ uint64_t timestamp_locked(Codec codec, uint64_t pts)
+ {
+-    Channel &ch = channels[codec];
++    Channel &ch = channels[slot_id(codec)];
+     if (pts == 0) {
+         struct timespec now;
+         clock_gettime(CLOCK_MONOTONIC, &now);
+@@ -381,11 +402,11 @@ uint64_t timestamp_locked(Codec codec, uint64_t pts)
+     }
+     if (ch.first_pts) {
+         ch.first_pts = false;
+-        if (pts <= last_pts[codec]) ch.pts_offset = last_pts[codec] + 1 - pts;
++        if (pts <= last_pts[slot_id(codec)]) ch.pts_offset = last_pts[slot_id(codec)] + 1 - pts;
+     }
+     pts += ch.pts_offset;
+-    if (pts <= last_pts[codec]) pts = last_pts[codec] + 1;
+-    return last_pts[codec] = pts;
++    if (pts <= last_pts[slot_id(codec)]) pts = last_pts[slot_id(codec)] + 1;
++    return last_pts[slot_id(codec)] = pts;
+ }
+ 
+ } // namespace
+@@ -422,7 +443,7 @@ bool deinitialize()
+ void stop(Codec codec)
+ {
+     if (!valid_codec(codec)) return;
+-    std::lock_guard<std::mutex> lock(channel_mutex[codec]);
++    std::lock_guard<std::mutex> lock(channel_mutex[slot_id(codec)]);
+     stop_locked(codec);
+ }
+ 
+@@ -432,17 +453,17 @@ int acquire(Codec codec, uint16_t width, uint16_t height, uint16_t quality,
+     if (frame) *frame = Frame{};
+     if (!frame || !valid_codec(codec) || width == 0 || height == 0 ||
+         width > 1920 || height > 1080 || width % 2 || height % 2 || fps == 0 || fps > 60 ||
+-        quality == 0 || (codec == MJPEG && quality > 100) || (codec == H264 && gop == 0)) return -2;
+-    std::unique_lock<std::mutex> lock(channel_mutex[codec]);
++        quality == 0 || (codec == MJPEG && quality > 100) || (is_video(codec) && gop == 0)) return -2;
++    std::unique_lock<std::mutex> lock(channel_mutex[slot_id(codec)]);
+     if (!source_ready || !vi_started) return -1;
+     if (source.fps_millihz) fps = std::min<uint64_t>(fps,
+         std::max<uint64_t>(1, (uint64_t(source.fps_millihz) + 500) / 1000));
+-    Channel &ch = channels[codec];
++    Channel &ch = channels[slot_id(codec)];
+     // Recover even if ReleaseStream failed: the Go sender only releases once.
+     if (ch.failed && !stop_locked(codec)) return -2;
+     if (ch.acquired) return -5;
+     if (!ch.receiving || ch.width != width || ch.height != height ||
+-        ch.quality != quality || ch.fps != fps || (codec == H264 && ch.gop != gop)) {
++        ch.quality != quality || ch.fps != fps || ch.active_codec != codec || (is_video(codec) && ch.gop != gop)) {
+         if (!start_locked(codec, width, height, quality, fps, gop)) {
+             stop_locked(codec);
+             return -2;
+@@ -453,7 +474,7 @@ int acquire(Codec codec, uint16_t width, uint16_t height, uint16_t quality,
+     ch.stream.u32PackCount = max_packs;
+     if (CVI_VENC_GetStream(channel_id(codec), &ch.stream, 1000) != CVI_SUCCESS) return -1;
+     ch.acquired = true;
+-    ch.token = ++next_token[codec];
++    ch.token = ++next_token[slot_id(codec)];
+ 
+     uint64_t size = 0;
+     bool valid = ch.stream.u32PackCount > 0 && ch.stream.u32PackCount <= max_packs;
+@@ -478,6 +499,7 @@ int acquire(Codec codec, uint16_t width, uint16_t height, uint16_t quality,
+         memcpy(frame->data + offset, pack.pu8Addr + pack.u32Offset, length);
+         offset += length;
+         if (codec == H264 && pack.DataType.enH264EType == H264E_NALU_IDRSLICE) frame->keyframe = true;
++        if (codec == H265 && (pack.DataType.enH265EType == H265E_NALU_IDRSLICE || pack.DataType.enH265EType == H265E_NALU_ISLICE)) frame->keyframe = true;
+     }
+     frame->size = offset;
+     frame->timestamp = timestamp_locked(codec, ch.packs[0].u64PTS);
+@@ -488,10 +510,20 @@ int acquire(Codec codec, uint16_t width, uint16_t height, uint16_t quality,
+ void release(Codec codec, uint64_t token)
+ {
+     if (!valid_codec(codec)) return;
+-    std::lock_guard<std::mutex> lock(channel_mutex[codec]);
++    std::lock_guard<std::mutex> lock(channel_mutex[slot_id(codec)]);
+     // HDMI teardown may have released this generation. The caller has a copy;
+     // a late release must not touch a newly created encoder's stream.
+-    if (token != 0 && channels[codec].token == token) release_locked(codec);
++    if (token != 0 && channels[slot_id(codec)].token == token) release_locked(codec);
++}
++
++int request_idr(Codec codec)
++{
++    if (!is_video(codec)) return -1;
++    std::lock_guard<std::mutex> lock(channel_mutex[slot_id(codec)]);
++    if (!channels[slot_id(codec)].receiving) return -1;
++    return CVI_VENC_RequestIDR(channel_id(codec), CVI_TRUE);
+ }
+ 
++bool supports_h265() { return true; }
++
+ } // namespace kvm_mmf
